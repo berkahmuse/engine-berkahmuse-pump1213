@@ -29,7 +29,7 @@
 import { runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
 // ---- strategy knobs -------------------------------------------------------
-const CLIP_LAMPORTS = 70_000_000n; // 0.07 SOL per entry; bigger clips pay too much impact
+const CLIP_LAMPORTS = 50_000_000n; // 0.05 SOL per entry; bigger clips pay too much impact
 const MAX_TAPE_RANGE = 0.35; // recent tape high/low-1: skip chaotic tapes
 const MIN_CLIP_LAMPORTS = 30_000_000n; // skip if the size cap forces less
 const MIN_TRADES = 30; // proven demand before a dip counts
