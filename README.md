@@ -21,9 +21,12 @@ once more while flow is still alive. This bot only buys the second kind:
   a tape that is active but not chaotic (recent high/low range at most 35%).
 - Fresh SOL is flowing in: real reserves are at least 15% higher than
   thirty trades ago. A price wiggle without money behind it is ignored.
-- Stake is a small fixed clip of 0.05 SOL (capped by the harness size cap),
-  because curve fees of about 1.25% per side plus transaction fees are the
-  main opponent, and bigger clips pay too much price impact.
+- Stake is a small fixed clip of 0.015 SOL (capped by the harness size
+  cap), because curve fees of about 1.25% per side plus transaction fees
+  are the main opponent, and bigger clips pay too much price impact. A
+  graded sweep on 2026-12-13 (0.05/0.03/0.02/0.015 SOL) improved net PnL
+  at every step down, so the clip sits just above the 0.01 SOL
+  round-trip guardrail bar.
 - Slippage caps are wide on purpose: a tight buy cap only fills entries
   whose price fell during the fill latency, and a tight sell cap traps a
   stopped position in a falling curve.

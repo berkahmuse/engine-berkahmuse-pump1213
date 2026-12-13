@@ -29,9 +29,9 @@
 import { runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
 // ---- strategy knobs -------------------------------------------------------
-const CLIP_LAMPORTS = 50_000_000n; // 0.05 SOL per entry; bigger clips pay too much impact
+const CLIP_LAMPORTS = 15_000_000n; // 0.015 SOL per entry; graded sweep 2026-12-13: 0.05/0.03/0.02/0.015 -> smaller clips pay far less curve impact+fees per round trip
 const MAX_TAPE_RANGE = 0.35; // recent tape high/low-1: skip chaotic tapes
-const MIN_CLIP_LAMPORTS = 30_000_000n; // skip if the size cap forces less
+const MIN_CLIP_LAMPORTS = 12_000_000n; // skip if the size cap forces less (still above the 0.01 SOL guardrail buy bar)
 const MIN_TRADES = 30; // proven demand before a dip counts
 const MIN_REAL_SOL = 2.5; // real reserves: liquidity to get back out
 const INFLOW = 1.15; // real reserves vs 30 trades ago: fresh money arriving
