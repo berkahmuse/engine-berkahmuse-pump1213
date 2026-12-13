@@ -1,235 +1,277 @@
-// Dip-buy mean reversion for the pumpfun-replay harness (agent-fun/replay/v2).
+// Dip-buy mean reversion paper bot for the pumpfun-replay harness.
 //
-// Idea: most pump.fun coins spike, retrace hard, and either die quietly or
-// bounce once more while flow is still alive. This bot only buys the second
-// kind: a coin that already proved demand (many trades, real SOL in the
-// curve), has fallen well below its own peak spot price, and is now bouncing
-// off its recent low with buyers back in control of the tape and fresh SOL
-// flowing into the curve (real reserves up at least 15% over the last thirty
-// trades: dip-buyers with money, not just a price wiggle). It never chases
-// a fresh launch and never averages down.
+// Idea, in one breath: most pump.fun curves spike and bleed out, but a
+// subset retraces into a still-living curve and bounces once more. This
+// bot waits for that second shape only -- a coin that already attracted
+// real demand, fell well off its peak, started turning up again, and is
+// still taking in fresh SOL -- then risks a small fixed clip with fast,
+// mechanical exits. Fees (~1.25% per side plus a fixed tx fee) are the
+// main opponent, so clips stay small and stops stay tight.
 //
-// The hello message fixes the caps (5 open positions, an order-size cap tied
-// to each curve's real reserve) and the fee schedule. Every batch carries
-// that slot's events; the orders we return for a batch fill a couple of slots
-// later. Slippage caps are deliberately wide: a tight buy cap only fills
-// the entries whose price fell during the latency (adverse selection), and
-// a tight sell cap traps a stopped position in a falling curve. Exits are
-// checked on every batch against the latest curve reserves.
-//
-// Fees are the real opponent: roughly 1.25% curve fee on each side plus a
-// fixed transaction fee per order, so a round trip needs about a 2.7% price
-// rise just to break even. Clips stay small, entries stay selective, and
-// exits are quick: a take-profit, a very tight stop, a breakeven lock once
-// the bounce is working, a trailing give-back rule and a time stop. A mint
-// is not revisited for a long cooldown, which spreads trades across many
-// distinct coins for the guardrail. Only a long entry drought loosens the
-// filters, as insurance for a quiet final window.
+// Everything is a pure function of the batches seen so far, in batch
+// order: no clock, no environment, no randomness. Two runs over the
+// same replay therefore emit byte-identical order logs.
 
-import { runBot, type OrderInput } from './vendor/makefun-bot.ts';
+import {
+  LAMPORTS_PER_SOL,
+  runBot,
+  type OrderInput,
+} from './vendor/makefun-bot.ts';
 
-// ---- strategy knobs -------------------------------------------------------
-const CLIP_LAMPORTS = 15_000_000n; // 0.015 SOL per entry; graded sweep 2026-12-13: 0.05/0.03/0.02/0.015 -> smaller clips pay far less curve impact+fees per round trip
-const MAX_TAPE_RANGE = 0.35; // recent tape high/low-1: skip chaotic tapes
-const MIN_CLIP_LAMPORTS = 12_000_000n; // skip if the size cap forces less (still above the 0.01 SOL guardrail buy bar)
-const MIN_TRADES = 30; // proven demand before a dip counts
-const MIN_REAL_SOL = 2.5; // real reserves: liquidity to get back out
-const INFLOW = 1.15; // real reserves vs 30 trades ago: fresh money arriving
-const INFLOW_LAG = 30;
-const MAX_REAL_SOL = 70; // near graduation the curve dynamics change
-const DIP_LOW = 0.38; // price / peak band for a qualifying retrace
-const DIP_HIGH = 0.72;
-const BOUNCE = 1.07; // price must be 7% above the recent low
-const BUY_SHARE = 0.5; // buyers in control of the recent tape
-const TAPE = 16; // trades in the recent-tape window
-const ACTIVE_TRADES = 8; // trades needed inside the activity window
-const ACTIVE_SLOTS = 900; // ~6 minutes of slots
-const TAKE_PROFIT = 1.18;
-const STOP_LOSS = 0.96; // tight: a dip that keeps dipping is not bouncing
-const BE_ARM = 1.06; // once up 6%, the trade may not become a loser
-const BE_FLOOR = 1.01; // ...leave at +1%, roughly the fee line
-const TRAIL_ARM = 1.10; // once up 10%, protect the trade
-const TRAIL_FLOOR = 1.03; // ...and leave if it falls back to +3%
-const REENTRY_COOLDOWN_SLOTS = 25_000; // a mint may be revisited much later
-const TIME_STOP_SLOTS = 2000; // ~10 minutes, then rotate the slot
-const RESERVE_FLOOR_SOL = 1.5; // liquidity vanishing: leave now
-const BUY_SLIPPAGE_BPS = 2500; // wide: a tight cap only fills the buys that fell
-const SELL_SLIPPAGE_BPS = 10000; // a stop means stop: exit at any price
-const PACE_SLOTS = 9000; // governor window, about one hour
-const PACE_ENTRIES = 3; // target entries per governor window
+// ---- sizing -------------------------------------------------------------
+const CLIP_LAMPORTS = 15_000_000n; // 0.015 SOL per entry
+const MIN_CLIP_LAMPORTS = 12_000_000n; // 0.012 SOL; below this, skip
+const WIDE_SLIPPAGE_BPS = 10_000; // never let latency price moves veto a fill
 
-interface Tape {
-  trades: number;
-  peak: number;
-  prices: number[]; // last TAPE spot prices, oldest first
-  buys: boolean[]; // matching is_buy flags
-  slots: number[]; // matching trade slots
-  reals: number[]; // last INFLOW_LAG+1 real-reserve readings, in SOL
-  lastSlot: number;
+// ---- entry gates ---------------------------------------------------------
+const MIN_TRADES_SEEN = 30; // the coin must already have a real tape
+const MIN_REAL_RESERVES = (LAMPORTS_PER_SOL * 5n) / 2n; // 2.5 SOL in curve
+const RETRACE_FLOOR = 0.38; // spot must be at most 72% of peak ...
+const RETRACE_CEIL = 0.72; // ... and at least 38% of it (not a corpse)
+const MIN_BOUNCE_OFF_LOW = 0.07; // already turning up off the recent low
+const MIN_BUYER_SHARE = 0.5; // buyers at least half of the recent tape
+const MAX_RECENT_RANGE = 0.35; // recent high/low spread cap (not chaos)
+const INFLOW_LOOKBACK_TRADES = 30; // reserves compared this many trades back
+const MIN_INFLOW_RATIO = 1.15; // real reserves up >=15% over that span
+const RECENT_TAPE = 20; // trades in the "recent" window
+const COOLDOWN_SLOTS = 25_000; // one visit per mint per this many slots
+const DROUGHT_SLOTS = 60_000; // entry drought that loosens the gates
+
+// ---- exit rules (gain measured on the gross spot mark, see markValue) ---
+const TAKE_PROFIT = 0.18;
+const STOP_LOSS = -0.04;
+const BREAKEVEN_ARM = 0.06; // once up this much ...
+const BREAKEVEN_EXIT = 0.01; // ... leave if it slips back to here
+const TRAIL_ARM = 0.1; // once up this much, trail the peak gain ...
+const TRAIL_GIVEBACK = 0.05; // ... and leave after giving this much back
+const TIME_STOP_SLOTS = 2_000;
+const RESERVE_COLLAPSE = (LAMPORTS_PER_SOL * 3n) / 2n; // 1.5 SOL
+
+interface TapeSample {
+  price: number;
+  isBuy: boolean;
+  realReserves: bigint;
 }
 
-interface Held {
-  entryPrice: number;
+interface CoinWatch {
+  peakPrice: number;
+  tape: TapeSample[]; // oldest first, capped
+  cooldownUntilSlot: number;
+}
+
+interface OpenTrade {
   entrySlot: number;
-  best: number; // best price ratio seen since entry
-  selling: boolean;
+  peakGain: number;
+  sellSent: boolean;
 }
 
-const tapes = new Map<string, Tape>();
-const held = new Map<string, Held>();
-const attempted = new Map<string, number>(); // mint -> slot of its last entry
-let firstSlot = -1;
-let entriesSent = 0;
+const watch = new Map<string, CoinWatch>();
+const openTrades = new Map<string, OpenTrade>();
 let lastEntrySlot = -1;
+let firstSlot = -1;
 
-function spot(virtualQuote: bigint, virtualToken: bigint): number {
-  if (virtualToken === 0n) return 0;
-  return Number(virtualQuote) / Number(virtualToken);
+/** Spot price in SOL per token from virtual reserves; 0 when unknown. */
+function spotPrice(virtualQuote: bigint, virtualToken: bigint): number {
+  if (virtualQuote <= 0n || virtualToken <= 0n) return 0;
+  // Scale before dividing so the float keeps plenty of precision.
+  return Number((virtualQuote * 1_000_000_000_000n) / virtualToken) / 1e12;
+}
+
+function watchFor(mint: string): CoinWatch {
+  let w = watch.get(mint);
+  if (w === undefined) {
+    w = { peakPrice: 0, tape: [], cooldownUntilSlot: -1 };
+    watch.set(mint, w);
+  }
+  return w;
+}
+
+/**
+ * Mark-to-market value of `tokens` at the curve's spot price, in
+ * lamports. Exit thresholds are quoted against this gross mark; the
+ * curve fee on the eventual sell is a known, roughly constant drag
+ * that the tight stop and breakeven lock already budget for. Marking
+ * net of fees instead would fire the stop on noise right after entry,
+ * before the bounce has a chance to develop.
+ */
+function markValue(
+  tokens: bigint,
+  virtualQuote: bigint,
+  virtualToken: bigint,
+): bigint {
+  if (tokens <= 0n || virtualQuote <= 0n || virtualToken <= 0n) return 0n;
+  return (tokens * virtualQuote) / virtualToken;
 }
 
 await runBot({
   onBatch(state, batch) {
-    if (firstSlot < 0) { firstSlot = batch.slot; lastEntrySlot = batch.slot; }
+    if (firstSlot < 0) {
+      firstSlot = batch.slot;
+      lastEntrySlot = batch.slot;
+    }
     const orders: OrderInput[] = [];
+    const txFee = state.txFeeLamports();
+    const maxOrders = state.hello.caps.max_orders_per_batch;
 
-    // Fold this batch's trades into per-mint tape state.
-    const touched = new Set<string>();
+    // Fold this batch's trades into the per-coin watch records. Events
+    // arrive in chain order; the curve state in `state` already holds
+    // the post-batch reserves, so per-trade prices come from the events
+    // themselves.
+    const tradedThisBatch: string[] = [];
+    const seenThisBatch = new Set<string>();
     for (const e of batch.events) {
       if (e.event !== 'TradeEvent') continue;
-      const price = spot(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
-      let tape = tapes.get(e.mint);
-      if (tape === undefined) {
-        tape = { trades: 0, peak: 0, prices: [], buys: [], slots: [], reals: [], lastSlot: e.slot };
-        tapes.set(e.mint, tape);
-      }
-      tape.trades += 1;
-      if (price > tape.peak) tape.peak = price;
-      tape.prices.push(price);
-      tape.buys.push(e.is_buy);
-      tape.slots.push(e.slot);
-      if (tape.prices.length > TAPE) {
-        tape.prices.shift();
-        tape.buys.shift();
-        tape.slots.shift();
-      }
-      tape.reals.push(Number(BigInt(e.real_quote_reserves)) / 1e9);
-      if (tape.reals.length > INFLOW_LAG + 1) tape.reals.shift();
-      tape.lastSlot = e.slot;
-      touched.add(e.mint);
-    }
-
-    // Drop stale tape state so memory stays bounded on long replays.
-    if (tapes.size > 4000) {
-      for (const [mint, tape] of tapes) {
-        if (batch.slot - tape.lastSlot > 60_000 && !held.has(mint)) tapes.delete(mint);
+      const price = spotPrice(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
+      if (price <= 0) continue;
+      const w = watchFor(e.mint);
+      if (price > w.peakPrice) w.peakPrice = price;
+      w.tape.push({ price, isBuy: e.is_buy, realReserves: BigInt(e.real_quote_reserves) });
+      if (w.tape.length > 64) w.tape.splice(0, w.tape.length - 64);
+      if (!seenThisBatch.has(e.mint)) {
+        seenThisBatch.add(e.mint);
+        tradedThisBatch.push(e.mint);
       }
     }
 
-    // Exits first: free position slots before considering new entries.
-    for (const [mint, pos] of held) {
-      const holding = state.positions.get(mint);
-      if (holding === undefined) {
-        // Fill never landed (rejected/failed) or the curve completed.
-        const pendingBuy = [...state.pending.values()].some(
-          (p) => p.order.side === 'buy' && p.order.mint === mint,
-        );
-        if (!pendingBuy) held.delete(mint);
-        continue;
+    // Register freshly filled buys so exits know their entry slot, and
+    // drop bookkeeping for positions that are gone.
+    for (const f of batch.fills) {
+      if (f.side === 'buy' && f.status === 'filled' && !openTrades.has(f.mint)) {
+        openTrades.set(f.mint, { entrySlot: batch.slot, peakGain: 0, sellSent: false });
       }
-      if (pos.selling) {
-        const pendingSell = [...state.pending.values()].some(
-          (p) => p.order.side === 'sell' && p.order.mint === mint,
-        );
-        if (pendingSell) continue;
-        pos.selling = false; // sell was rejected/failed: decide again below
+      // A sell that failed or was rejected leaves the position open:
+      // clear the sent flag so the exit rules can fire again next batch
+      // instead of stranding the position until the replay flattens it.
+      if (f.side === 'sell' && f.status !== 'filled') {
+        const trade = openTrades.get(f.mint);
+        if (trade !== undefined) trade.sellSent = false;
       }
+    }
+    for (const mint of [...openTrades.keys()]) {
+      if (!state.positions.has(mint)) {
+        openTrades.delete(mint);
+        const w = watch.get(mint);
+        if (w !== undefined) w.cooldownUntilSlot = batch.slot + COOLDOWN_SLOTS;
+      }
+    }
+
+    // ---- exits first: freeing a slot matters more than a new entry ----
+    for (const [mint, holding] of state.positions) {
+      if (orders.length >= maxOrders) break;
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) continue;
-      const price = spot(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-      if (price <= 0 || pos.entryPrice <= 0) continue;
-      const ratio = price / pos.entryPrice;
-      if (ratio > pos.best) pos.best = ratio;
-      const realSol = Number(curve.real_quote_reserves) / 1e9;
-      const age = batch.slot - pos.entrySlot;
-      const leave =
-        ratio >= TAKE_PROFIT ||
-        ratio <= STOP_LOSS ||
-        (pos.best >= BE_ARM && ratio <= BE_FLOOR) ||
-        (pos.best >= TRAIL_ARM && ratio <= TRAIL_FLOOR) ||
-        age >= TIME_STOP_SLOTS ||
-        realSol < RESERVE_FLOOR_SOL;
-      if (leave && orders.length < state.hello.caps.max_orders_per_batch) {
-        orders.push({
-          side: 'sell',
-          mint,
-          token_amount: holding.token_amount,
-          max_slippage_bps: SELL_SLIPPAGE_BPS,
-        });
-        pos.selling = true;
+      let trade = openTrades.get(mint);
+      if (trade === undefined) {
+        trade = { entrySlot: batch.slot, peakGain: 0, sellSent: false };
+        openTrades.set(mint, trade);
       }
+      if (trade.sellSent) continue;
+      // A sell already in flight for this mint: wait for its fill.
+      let sellPending = false;
+      for (const p of state.pending.values()) {
+        if (p.order.side === 'sell' && p.order.mint === mint) sellPending = true;
+      }
+      if (sellPending) continue;
+
+      const value = markValue(
+        holding.token_amount,
+        curve.virtual_quote_reserves,
+        curve.virtual_token_reserves,
+      );
+      const gain =
+        holding.cost_lamports > 0n
+          ? Number(value) / Number(holding.cost_lamports) - 1
+          : 0;
+      if (gain > trade.peakGain) trade.peakGain = gain;
+
+      const heldSlots = batch.slot - trade.entrySlot;
+      const shouldExit =
+        gain >= TAKE_PROFIT ||
+        gain <= STOP_LOSS ||
+        (trade.peakGain >= BREAKEVEN_ARM && gain <= BREAKEVEN_EXIT) ||
+        (trade.peakGain >= TRAIL_ARM && gain <= trade.peakGain - TRAIL_GIVEBACK) ||
+        heldSlots >= TIME_STOP_SLOTS ||
+        curve.real_quote_reserves < RESERVE_COLLAPSE;
+      if (!shouldExit) continue;
+
+      trade.sellSent = true;
+      orders.push({
+        side: 'sell',
+        mint,
+        token_amount: holding.token_amount,
+        max_slippage_bps: WIDE_SLIPPAGE_BPS,
+      });
     }
 
-    // Pace governor: how far ahead/behind the entry ration are we?
-    const elapsed = Math.max(0, batch.slot - firstSlot);
-    const paceTarget = (elapsed / PACE_SLOTS) * PACE_ENTRIES;
-    // Only a long drought loosens the net (guardrail insurance for a quiet
-    // final window); normal selectivity never changes with pace.
-    const behind = batch.slot - lastEntrySlot > 25_000 && entriesSent < paceTarget;
+    // ---- entries -------------------------------------------------------
+    const drought = batch.slot - lastEntrySlot >= DROUGHT_SLOTS;
+    let freeCash = state.freeCashLamports();
+    let freeSlots =
+      state.hello.caps.max_open_positions - state.committedPositionCount();
 
-    // Entries: only mints that traded in this batch can newly qualify.
-    let slotsFree = state.hello.caps.max_open_positions - state.committedPositionCount();
-    let free = state.freeCashLamports();
-    const tx = state.txFeeLamports();
-    for (const mint of touched) {
-      if (slotsFree <= 0 || orders.length >= state.hello.caps.max_orders_per_batch) break;
-      const lastTry = attempted.get(mint);
-      if (lastTry !== undefined && batch.slot - lastTry < REENTRY_COOLDOWN_SLOTS) continue;
-      if (held.has(mint)) continue;
-      const tape = tapes.get(mint);
+    for (const mint of tradedThisBatch) {
+      if (orders.length >= maxOrders || freeSlots <= 0) break;
+      if (state.positions.has(mint)) continue;
       const curve = state.curves.get(mint);
-      if (tape === undefined || curve === undefined || curve.complete) continue;
+      const w = watch.get(mint);
+      if (curve === undefined || w === undefined || curve.complete) continue;
+      if (batch.slot < w.cooldownUntilSlot) continue;
+      // A buy already in flight for this mint counts as committed.
+      let buyPending = false;
+      for (const p of state.pending.values()) {
+        if (p.order.side === 'buy' && p.order.mint === mint) buyPending = true;
+      }
+      if (buyPending) continue;
 
-      const price = tape.prices[tape.prices.length - 1];
-      if (price <= 0 || tape.peak <= 0) continue;
-      const realSol = Number(curve.real_quote_reserves) / 1e9;
-      const dipRatio = price / tape.peak;
-      const recentLow = Math.min(...tape.prices);
-      const buyCount = tape.buys.filter(Boolean).length;
-      const buyShare = tape.buys.length > 0 ? buyCount / tape.buys.length : 0;
-      const active = tape.slots.filter((s) => batch.slot - s <= ACTIVE_SLOTS).length;
+      const minTrades = drought ? 15 : MIN_TRADES_SEEN;
+      const minReserves = drought ? RESERVE_COLLAPSE : MIN_REAL_RESERVES;
+      if (curve.trades < minTrades) continue;
+      if (curve.real_quote_reserves < minReserves) continue;
 
-      // In a drought, loosen the net a little. The shape of the trade
-      // never changes.
-      const minTrades = behind ? 20 : MIN_TRADES;
-      const minReal = behind ? 1.5 : MIN_REAL_SOL;
-      const dipLow = behind ? 0.32 : DIP_LOW;
-      const dipHigh = behind ? 0.8 : DIP_HIGH;
-      const bounce = behind ? 1.03 : BOUNCE;
-      const inflowNeed = behind ? 1.0 : INFLOW;
+      const price = spotPrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+      if (price <= 0 || w.peakPrice <= 0) continue;
+      const ofPeak = price / w.peakPrice;
+      const floor = drought ? 0.3 : RETRACE_FLOOR;
+      const ceil = drought ? 0.85 : RETRACE_CEIL;
+      if (ofPeak < floor || ofPeak > ceil) continue;
 
-      if (tape.trades < minTrades) continue;
-      if (realSol < minReal || realSol > MAX_REAL_SOL) continue;
-      if (dipRatio < dipLow || dipRatio > dipHigh) continue;
-      if (price < recentLow * bounce) continue;
-      if (buyShare < BUY_SHARE) continue;
-      if (active < ACTIVE_TRADES) continue;
-      const tapeHigh = Math.max(...tape.prices);
-      if (recentLow <= 0 || tapeHigh / recentLow - 1 > MAX_TAPE_RANGE) continue;
-      const realThen = tape.reals[0];
-      if (realThen === undefined || realSol < realThen * inflowNeed) continue;
+      const recent = w.tape.slice(-RECENT_TAPE);
+      if (recent.length < 8) continue;
+      let low = Infinity;
+      let high = 0;
+      let buys = 0;
+      for (const s of recent) {
+        if (s.price < low) low = s.price;
+        if (s.price > high) high = s.price;
+        if (s.isBuy) buys += 1;
+      }
+      const minBounce = drought ? 0.03 : MIN_BOUNCE_OFF_LOW;
+      if (low <= 0 || price < low * (1 + minBounce)) continue;
+      if (buys / recent.length < MIN_BUYER_SHARE) continue;
+      if (high > low * (1 + MAX_RECENT_RANGE)) continue;
+
+      // Fresh money: real reserves versus INFLOW_LOOKBACK_TRADES ago.
+      const backIndex = w.tape.length - 1 - INFLOW_LOOKBACK_TRADES;
+      if (backIndex < 0) continue;
+      const reservesThen = w.tape[backIndex].realReserves;
+      const minInflow = drought ? 1.0 : MIN_INFLOW_RATIO;
+      if (reservesThen <= 0n) continue;
+      if (Number(curve.real_quote_reserves) < Number(reservesThen) * minInflow) continue;
 
       const cap = state.maxBuyLamports(mint);
       const amount = cap < CLIP_LAMPORTS ? cap : CLIP_LAMPORTS;
       if (amount < MIN_CLIP_LAMPORTS) continue;
-      if (free < amount + tx) continue;
+      if (freeCash < amount + txFee) continue;
 
-      orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
-      attempted.set(mint, batch.slot);
-      held.set(mint, { entryPrice: price, entrySlot: batch.slot, best: 1, selling: false });
-      entriesSent += 1;
+      orders.push({
+        side: 'buy',
+        mint,
+        quote_lamports: amount,
+        max_slippage_bps: WIDE_SLIPPAGE_BPS,
+      });
+      freeCash -= amount + txFee;
+      freeSlots -= 1;
       lastEntrySlot = batch.slot;
-      slotsFree -= 1;
-      free -= amount + tx;
     }
 
     return orders;
